@@ -216,6 +216,7 @@ class BaseModel(torch.nn.Module):
         logging.info("model_type {}".format(model_type.name))
         logging.debug("adm {}".format(self.adm_channels))
         self.memory_usage_factor = model_config.memory_usage_factor
+        self.memory_usage_factor_fallback = getattr(model_config, "memory_usage_factor_fallback", None)
         self.memory_usage_factor_conds = ()
         self.memory_usage_shape_process = {}
 
@@ -461,7 +462,9 @@ class BaseModel(torch.nn.Module):
         else:
             #TODO: this formula might be too aggressive since I tweaked the sub-quad and split algorithms to use less memory.
             area = sum(map(lambda input_shape: input_shape[0] * math.prod(input_shape[2:]), input_shapes))
-            return (area * 0.15 * self.memory_usage_factor) * (1024 * 1024)
+            fallback_factor = getattr(self, "memory_usage_factor_fallback", None)
+            factor = self.memory_usage_factor if fallback_factor is None else fallback_factor
+            return (area * 0.15 * factor) * (1024 * 1024)
 
     def extra_conds_shapes(self, **kwargs):
         return {}

@@ -1249,7 +1249,8 @@ class ZImage(Lumina2):
         "shift": 3.0,
     }
 
-    memory_usage_factor = 2.8
+    memory_usage_factor = 5.0
+    memory_usage_factor_fallback = 2.8
 
     supported_inference_dtypes = [torch.bfloat16, torch.float32]
 
@@ -1274,6 +1275,7 @@ class ZImagePixelSpace(ZImage):
 
     # Much lower memory than latent-space models (no VAE, small patches).
     memory_usage_factor = 0.03 # TODO: figure out the optimal value for this.
+    memory_usage_factor_fallback = None
 
     def get_model(self, state_dict, prefix="", device=None):
         return model_base.ZImagePixelSpace(self, device=device)

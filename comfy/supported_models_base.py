@@ -47,6 +47,7 @@ class BASE:
     supported_inference_dtypes = [torch.float16, torch.bfloat16, torch.float32]
 
     memory_usage_factor = 2.0
+    memory_usage_factor_fallback = None
 
     manual_cast_dtype = None
     custom_operations = None
