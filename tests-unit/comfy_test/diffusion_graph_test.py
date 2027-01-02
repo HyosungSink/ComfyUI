@@ -227,7 +227,7 @@ def test_blas_warmup_precedes_new_allocation_recordings(monkeypatch, enabled, re
     prefetch = comfy.model_prefetch
     events = []
     device = torch.device("cuda:1")
-    stream = object()
+    stream = SimpleNamespace(device=device)
     capture_stream = object()
     graphs = {}
 
@@ -242,7 +242,7 @@ def test_blas_warmup_precedes_new_allocation_recordings(monkeypatch, enabled, re
         assert actual_stream is stream
         assert assert_breaks == prefetch.args.assert_graph_breaks
         events.append("record")
-        return SimpleNamespace(push=lambda: events.append("push"), pop=lambda: events.append("pop") or False)
+        return SimpleNamespace(push=lambda: events.append("push"), pop=lambda: events.append("pop") or False, physical_bytes=0)
 
     def warmup(actual_device):
         assert actual_device == device
