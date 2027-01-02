@@ -889,6 +889,28 @@ def extra_reserved_memory():
 def minimum_inference_memory():
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
+def _cuda_private_pool_unallocated(dev, stats):
+    if not any(
+        v > 0 for k, v in stats.items()
+        if k.startswith("reserved_bytes_by_private_pools.") and k.endswith(".all.current")
+    ):
+        return 0
+    if isinstance(dev, int):
+        dev_index = dev
+    else:
+        dev_obj = torch.device(dev) if isinstance(dev, str) else dev
+        if hasattr(dev_obj, "index") and dev_obj.index is not None:
+            dev_index = dev_obj.index
+        elif torch.cuda.is_available():
+            dev_index = torch.cuda.current_device()
+        else:
+            return 0
+    return sum(
+        seg["total_size"] - seg["active_size"]
+        for seg in torch.cuda.memory_snapshot()
+        if seg.get("device") == dev_index and seg.get("segment_pool_id", (0, 0)) != (0, 0)
+    )
+
 def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins_required=0, ram_required=0):
     cleanup_models_gc()
     if not for_dynamic:
@@ -903,36 +925,62 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
             if shift_model not in keep_loaded and not shift_model.is_dead():
                 model = shift_model.model
                 if for_dynamic and model.is_dynamic() and model.model.dynamic_pins[model.load_device]["active"]:
-                    memory_required -= model.loaded_size()
+                    memory_required -= model.reclaimable_dynamic_size()
                     continue
                 can_unload.append((-shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
     can_unload_sorted = sorted(can_unload)
-    for x in can_unload_sorted:
-        i = x[-1]
-        memory_to_free = 1e32
-        if not DISABLE_SMART_MEMORY or device is None:
-            memory_to_free = 0 if device is None else memory_required - get_free_memory(device)
-            if current_loaded_models[i].model.is_dynamic() and for_dynamic:
-                #don't actually unload dynamic models for the sake of other dynamic models
-                #as that works on-demand.
-                memory_required -= current_loaded_models[i].model.loaded_size()
-                memory_to_free = 0
-        if memory_to_free > 0 and current_loaded_models[i].model_unload(memory_to_free):
-            logging.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
-            unloaded_model.append(i)
+    skipped_dynamic = []
+    try:
+        for x in can_unload_sorted:
+            i = x[-1]
+            memory_to_free = 1e32
+            if not DISABLE_SMART_MEMORY or device is None:
+                if current_loaded_models[i].model.is_dynamic() and for_dynamic:
+                    #don't actually unload dynamic models for the sake of other dynamic models
+                    #as that works on-demand.
+                    reclaimable = current_loaded_models[i].model.reclaimable_dynamic_size()
+                    memory_required -= reclaimable
+                    memory_to_free = 0
+                    skipped_dynamic.append((current_loaded_models[i], reclaimable))
+                else:
+                    memory_to_free = 0 if device is None else memory_required - get_free_memory(device)
+            if memory_to_free > 0 and current_loaded_models[i].model_unload(memory_to_free):
+                logging.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
+                unloaded_model.append(i)
+    finally:
+        for i in sorted(unloaded_model, reverse=True):
+            unloaded_models.append(current_loaded_models.pop(i))
 
-    for i in sorted(unloaded_model, reverse=True):
-        unloaded_models.append(current_loaded_models.pop(i))
+    if len(unloaded_models) > 0:
+        soft_empty_cache()
+
+    if for_dynamic and skipped_dynamic and device is not None and not DISABLE_SMART_MEMORY:
+        free_mem = get_free_memory(device)
+        if memory_required > free_mem:
+            for shift_model, reclaimable in skipped_dynamic:
+                if memory_required <= free_mem:
+                    break
+                model = shift_model.model
+                if model is None or shift_model.model_finalizer is None or not model.has_cuda_graphs():
+                    continue
+                if shift_model.model_unload():
+                    logging.debug(f"Unloading {model.model.__class__.__name__}")
+                    memory_required += reclaimable
+                    for idx in range(len(current_loaded_models) - 1, -1, -1):
+                        if current_loaded_models[idx] is shift_model:
+                            current_loaded_models.pop(idx)
+                            break
+                    unloaded_models.append(shift_model)
+                    soft_empty_cache()
+                    free_mem = get_free_memory(device)
 
     if not for_dynamic and pins_required > 0:
         ensure_pin_budget(pins_required)
         ensure_pin_registerable(pins_required)
 
-    if len(unloaded_model) > 0:
-        soft_empty_cache()
-    elif device is not None:
+    if len(unloaded_models) == 0 and device is not None:
         if vram_state != VRAMState.HIGH_VRAM:
             mem_free_total, mem_free_torch = get_free_memory(device, torch_free_too=True)
             if mem_free_torch > mem_free_total * 0.25:
@@ -1961,7 +2009,7 @@ def get_free_memory(dev=None, torch_free_too=False):
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
             mem_free_cuda, _ = torch.cuda.mem_get_info(dev)
-            mem_free_torch = mem_reserved - mem_active
+            mem_free_torch = max(0, mem_reserved - mem_active - _cuda_private_pool_unallocated(dev, stats))
             mem_free_total = mem_free_cuda + mem_free_torch
 
     if torch_free_too:

@@ -405,6 +405,12 @@ class ModelPatcher:
     def is_dynamic(self):
         return False
 
+    def reclaimable_dynamic_size(self):
+        return 0
+
+    def has_cuda_graphs(self):
+        return False
+
     def model_size(self):
         if self.size > 0:
             return self.size
@@ -1889,9 +1895,15 @@ class ModelPatcherDynamic(ModelPatcher):
             self.model.dynamic_vbars[self.load_device] = vbar
         return vbar
 
-    def loaded_size(self):
+    def reclaimable_dynamic_size(self):
         vbar = self._vbar_get()
-        return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory
+        return vbar.loaded_size() if vbar is not None else 0
+
+    def loaded_size(self):
+        return self.reclaimable_dynamic_size() + self.model.model_loaded_weight_memory
+
+    def has_cuda_graphs(self):
+        return comfy.model_prefetch.has_model_graphs(self.model)
 
     #Pinning is deferred to ops time. Assert against this API to avoid pin leaks.
 
@@ -2248,10 +2260,13 @@ class ModelPatcherDynamic(ModelPatcher):
         super().unpatch_model(device_to=None, unpatch_weights=False)
 
         if unpatch_weights:
+            graph_error = comfy.model_prefetch.drop_model_graphs(self.model, self.load_device)
             self.partially_unload(None, 1e32)
             self.partially_unload_ram(1e32)
             for m in self.model.modules():
                 move_weight_functions(m, device_to)
+            if graph_error is not None:
+                raise graph_error
 
     def partially_load(self, device_to, extra_memory=0, force_patch_weights=False):
         assert not force_patch_weights #See above
