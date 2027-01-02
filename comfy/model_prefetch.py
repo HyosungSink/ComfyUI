@@ -105,10 +105,10 @@ def malloc_graph_begin(device):
             # CUDAGraph.reset() releases workspaces even when its stream is retained.
             with torch.cuda.stream(capture_stream):
                 _warmup_blas(device)
-        graph = comfy_aimdo.malloc_graph.record(
-            comfy.model_management.current_stream(device), args.assert_graph_breaks
-        )
+        stream = comfy.model_management.current_stream(device)
+        graph = comfy_aimdo.malloc_graph.record(stream, args.assert_graph_breaks)
         graph._comfy_cuda_graph_modules = weakref.WeakSet()
+        graph._comfy_device = stream.device
         MALLOC_GRAPHS[thread_id] = graph
     else:
         graph.push()
@@ -117,6 +117,35 @@ def malloc_graph_begin(device):
     graph._comfy_active = True
     MALLOC_GRAPH_USED = True
 
+def _reclaimable_vbar_bytes(device_index):
+    reclaimable = 0
+    seen = set()
+    for model in comfy.model_management.loaded_models():
+        if model is None or not model.is_dynamic():
+            continue
+        for vbar in model.model.dynamic_vbars.values():
+            if vbar.device != device_index or id(vbar) in seen:
+                continue
+            seen.add(id(vbar))
+            # Aimdo also honors a per-VBAR watermark_limit floor, which ComfyUI leaves at 0.
+            residency = vbar.get_residency()[:vbar.get_watermark()]
+            reclaimable += sum(1 for state in residency if (state & 3) == 1) * (32 << 20)
+    return reclaimable
+
+def _should_release_malloc_graph(graph):
+    if graph._comfy_cuda_graph_modules or not comfy.memory_management.aimdo_enabled:
+        return False
+    device = graph._comfy_device
+    if not comfy.model_management.is_device_cuda(device) or not graph.physical_bytes:
+        return False
+    headroom = comfy.model_management.minimum_inference_memory() + int(args.vram_headroom * 1024 ** 3)
+    if torch.cuda.mem_get_info(device)[0] >= headroom:
+        return False
+    free_mem = comfy.model_management.get_free_memory(device)
+    if free_mem >= headroom:
+        return False
+    return free_mem + _reclaimable_vbar_bytes(device.index) < headroom
+
 def malloc_graph_end():
     thread_id = threading.get_ident()
     graph = MALLOC_GRAPHS.get(thread_id)
@@ -124,6 +153,11 @@ def malloc_graph_end():
         if graph.pop():
             _malloc_graph_break()
         graph._comfy_active = False
+        if _should_release_malloc_graph(graph):
+            device = graph._comfy_device
+            del graph
+            with comfy.model_management.cuda_device_context(device):
+                cleanup_malloc_graph()
 
 def cleanup_malloc_graph():
     global MALLOC_GRAPH_ROGUES
