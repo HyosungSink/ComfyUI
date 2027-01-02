@@ -228,10 +228,34 @@ def _drop_graph(module):
     # reset() through the bound method surfaces the allocator's benign
     # "uncaptured free of a captured allocation" as catchable Python warnings;
     # a plain del frees from the C++ dealloc path and spams stderr instead
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        graph["graph"].reset()
-    del module._comfy_graph
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            graph["graph"].reset()
+    finally:
+        del module._comfy_graph
+
+def has_model_graphs(model):
+    return isinstance(model, torch.nn.Module) and any(
+        getattr(m, "_comfy_graph", None) is not None for m in model.modules()
+    )
+
+def drop_model_graphs(model, device):
+    if not isinstance(model, torch.nn.Module):
+        return None
+    graphed = [m for m in model.modules() if getattr(m, "_comfy_graph", None) is not None]
+    if not graphed:
+        return None
+    first_error = None
+    with comfy.model_management.cuda_device_context(device):
+        comfy.model_management.synchronize()
+        for m in graphed:
+            try:
+                _drop_graph(m)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+    return first_error
 
 def cleanup_prefetch_queues():
     global PREFETCH_QUEUES
